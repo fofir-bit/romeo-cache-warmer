@@ -1,0 +1,29 @@
+name: Warm cache - mobile fast (manual)
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: warm-cache-mobile-fast
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Mobile-only fast warm (sitemap pages only)
+        env:
+          SITE_URL: https://romeo-gifts.co.il
+          CONCURRENCY: '3'
+          DELAY_MS: '150'
+          REQ_TIMEOUT_MS: '20000'
+          VERIFY: 'false'
+          WARM_VARIATIONS: 'false'
+          WARM_MOBILE: 'false'
+          USER_AGENT: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 RomeoCacheWarmer/3.0'
+        run: node warm.js
