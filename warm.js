@@ -45,7 +45,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // RETRY_429 > 0 -> on a 429, all workers pause RETRY_429_WAIT_MS and the URL is retried.
 const RETRY_429 = parseInt(process.env.RETRY_429 || '0', 10);
 const RETRY_429_WAIT_MS = parseInt(process.env.RETRY_429_WAIT_MS || '45000', 10);
+const RETRY_429_MAX_WAIT_MS = parseInt(process.env.RETRY_429_MAX_WAIT_MS || '180000', 10);
 let pauseUntil = 0;
+let nextWait = RETRY_429_WAIT_MS; // grows x2 on back-to-back 429s, resets after a success
+let lastPauseEnd = 0;
+let loggedBlocker = false;
+let total429 = 0;
+let pauses = 0;
 
 async function timedFetch(url, ua = UA) {
   const ctrl = new AbortController();
@@ -58,7 +64,8 @@ async function timedFetch(url, ua = UA) {
       signal: ctrl.signal,
     });
     const body = await res.text();
-    return { ok: res.ok, status: res.status, ms: Date.now() - t0, cf: res.headers.get('cf-cache-status') || '-', body };
+    return { ok: res.ok, status: res.status, ms: Date.now() - t0, cf: res.headers.get('cf-cache-status') || '-', body,
+      server: res.headers.get('server') || '-', ray: res.headers.get('cf-ray') || '-', retryAfter: res.headers.get('retry-after') || '-' };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, cf: 'ERR', error: String((e && e.name) || e), body: '' };
   } finally {
@@ -159,10 +166,24 @@ async function pass(name, items, ua = UA) {
         const wait = pauseUntil - Date.now();
         if (wait > 0) await sleep(wait);
         r = await timedFetch(it.url, ua);
-        if (r.status !== 429 || attempt >= RETRY_429) break;
+        if (r.status !== 429) {
+          if (r.ok && Date.now() - lastPauseEnd > 5000) nextWait = RETRY_429_WAIT_MS;
+          break;
+        }
+        total429++;
+        if (!loggedBlocker) {
+          loggedBlocker = true;
+          console.log(`[${name}] first 429 headers: server=${r.server} cf-ray=${r.ray} retry-after=${r.retryAfter}`);
+        }
+        if (attempt >= RETRY_429) break;
         if (pauseUntil < Date.now()) {
-          pauseUntil = Date.now() + RETRY_429_WAIT_MS;
-          console.log(`[${name}] 429 at ${my + 1}/${items.length} -> pausing ${RETRY_429_WAIT_MS / 1000}s`);
+          const ra = parseInt(r.retryAfter, 10);
+          const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, RETRY_429_MAX_WAIT_MS) : nextWait;
+          pauseUntil = Date.now() + wait;
+          lastPauseEnd = pauseUntil;
+          pauses++;
+          console.log(`[${name}] 429 at ${my + 1}/${items.length} -> pausing ${Math.round(wait / 1000)}s`);
+          nextWait = Math.min(nextWait * 2, RETRY_429_MAX_WAIT_MS);
         }
       }
       results.push({ url: it.url, group: it.group, status: r.status, ms: r.ms, cf: r.cf, error: r.error });
@@ -225,6 +246,7 @@ function summarizeByGroup(results) {
   }
 
   let stats = summarize('result', all);
+  console.log(`---- rate limit: ${total429} x 429 received, ${pauses} pauses (RETRY_429=${RETRY_429})`);
   if (VERIFY) {
     await sleep(1500);
     const verify = await pass('verify', items);

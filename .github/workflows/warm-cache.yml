@@ -18,7 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     # v3 warms ~300 sitemap + ~390 variation URLs twice (desktop + mobile User-Agent),
     # so a fully cold run can take ~50 min.
-    timeout-minutes: 60
+    # Dec 2026: + pause-and-retry on 429 (host rate-limits runner IPs), so allow longer.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -33,6 +34,8 @@ jobs:
           VERIFY: 'false' # single warming pass (faster run)
           WARM_VARIATIONS: 'true' # v2: also warm ?attribute_pa_... variation URLs
           WARM_MOBILE: 'true' # v3: second pass with a mobile User-Agent (WP Rocket mobile cache)
+          RETRY_429: '6' # v4: on HTTP 429 pause (45s, doubling to 180s max) and retry the URL
+          RETRY_429_WAIT_MS: '45000'
         run: |
           for attempt in 1 2 3; do
             echo "=== Warm attempt $attempt ==="
