@@ -19,8 +19,8 @@ jobs:
       - name: Mobile-only fast warm (sitemap pages only)
         env:
           SITE_URL: https://romeo-gifts.co.il
-          CONCURRENCY: '3'
-          DELAY_MS: '150'
+          CONCURRENCY: '2'
+          DELAY_MS: '450'
           REQ_TIMEOUT_MS: '20000'
           VERIFY: 'false'
           WARM_VARIATIONS: 'false'
