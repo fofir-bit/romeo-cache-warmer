@@ -10,7 +10,7 @@ concurrency:
 jobs:
   warm:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -25,5 +25,7 @@ jobs:
           VERIFY: 'false'
           WARM_VARIATIONS: 'false'
           WARM_MOBILE: 'false'
+          RETRY_429: '6'
+          RETRY_429_WAIT_MS: '45000'
           USER_AGENT: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
         run: node warm.js

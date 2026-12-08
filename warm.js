@@ -41,6 +41,11 @@ const WARM_MOBILE = (process.env.WARM_MOBILE || 'true') !== 'false'; // v3: seco
 const MOBILE_UA = process.env.MOBILE_USER_AGENT || 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 RomeoCacheWarmer/3.0';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Dec 2026: the host rate-limits GitHub runner IPs (HTTP 429 after ~90 pages).
+// RETRY_429 > 0 -> on a 429, all workers pause RETRY_429_WAIT_MS and the URL is retried.
+const RETRY_429 = parseInt(process.env.RETRY_429 || '0', 10);
+const RETRY_429_WAIT_MS = parseInt(process.env.RETRY_429_WAIT_MS || '45000', 10);
+let pauseUntil = 0;
 
 async function timedFetch(url, ua = UA) {
   const ctrl = new AbortController();
@@ -149,7 +154,17 @@ async function pass(name, items, ua = UA) {
     while (idx < items.length) {
       const my = idx++;
       const it = items[my];
-      const r = await timedFetch(it.url, ua);
+      let r;
+      for (let attempt = 0; ; attempt++) {
+        const wait = pauseUntil - Date.now();
+        if (wait > 0) await sleep(wait);
+        r = await timedFetch(it.url, ua);
+        if (r.status !== 429 || attempt >= RETRY_429) break;
+        if (pauseUntil < Date.now()) {
+          pauseUntil = Date.now() + RETRY_429_WAIT_MS;
+          console.log(`[${name}] 429 at ${my + 1}/${items.length} -> pausing ${RETRY_429_WAIT_MS / 1000}s`);
+        }
+      }
       results.push({ url: it.url, group: it.group, status: r.status, ms: r.ms, cf: r.cf, error: r.error });
       const tag = r.cf === 'HIT' ? 'HIT ' : r.cf === 'ERR' ? 'ERR ' : 'MISS';
       console.log(`[${name}] [${String(my + 1).padStart(3)}/${items.length}] ${it.group === 'variation' ? 'VAR ' : 'PAGE'} ${tag} ${r.status} ${String(r.ms).padStart(5)}ms ${it.url}`);
@@ -162,6 +177,8 @@ async function pass(name, items, ua = UA) {
 
 function summarize(label, results) {
   const hit = results.filter((r) => r.cf === 'HIT').length;
+  const rl = results.filter((r) => r.status === 429).length;
+  if (rl) console.log(`---- ${label}: ${rl} URLs still rate-limited (429), NOT warmed`);
   const miss = results.filter((r) => r.cf !== 'HIT' && r.cf !== 'ERR').length;
   const err = results.filter((r) => r.cf === 'ERR').length;
   const slow = results.filter((r) => r.ms > 2000).length;
