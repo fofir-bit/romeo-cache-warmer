@@ -41,6 +41,20 @@ const WARM_MOBILE = (process.env.WARM_MOBILE || 'true') !== 'false'; // v3: seco
 const MOBILE_UA = process.env.MOBILE_USER_AGENT || 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 RomeoCacheWarmer/3.0';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Dec 16 2026: HARD rate limit from Elementor Tier 3 (Aleksandar Vasic, Dec 14):
+// at most 1 request per 10 seconds to the site. Faster traffic may be treated as a
+// bot attack. Every request this script makes (sitemaps, Store API, pages) waits for
+// its slot, start to start, whatever CONCURRENCY or DELAY_MS say.
+// MIN_INTERVAL_MS can be raised but never set below 10000.
+const MIN_INTERVAL_MS = Math.max(10000, parseInt(process.env.MIN_INTERVAL_MS || '11000', 10));
+let nextSlot = 0;
+async function throttle() {
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + MIN_INTERVAL_MS;
+  if (at > now) await sleep(at - now);
+}
 // Dec 2026: the host rate-limits GitHub runner IPs (HTTP 429 after ~90 pages).
 // RETRY_429 > 0 -> on a 429, all workers pause RETRY_429_WAIT_MS and the URL is retried.
 const RETRY_429 = parseInt(process.env.RETRY_429 || '0', 10);
@@ -54,6 +68,7 @@ let total429 = 0;
 let pauses = 0;
 
 async function timedFetch(url, ua = UA) {
+  await throttle();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT_MS);
   const t0 = Date.now();
@@ -111,6 +126,7 @@ async function collectVariationUrls() {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT_MS);
     let batch;
+    await throttle();
     try {
       const res = await fetch(api, { headers: { 'User-Agent': UA, Accept: 'application/json' }, signal: ctrl.signal });
       if (!res.ok) { console.warn(`[variations] Store API returned ${res.status} on page ${page} — skipping variation warming.`); return [...urls]; }
@@ -217,7 +233,7 @@ function summarizeByGroup(results) {
 }
 
 (async () => {
-  console.log(`Cache warm start ${new Date().toISOString()} -> ${SITE} (concurrency=${CONCURRENCY}, variations=${WARM_VARIATIONS}, mobile=${WARM_MOBILE})`);
+  console.log(`Cache warm start ${new Date().toISOString()} -> ${SITE} (concurrency=${CONCURRENCY}, min interval=${MIN_INTERVAL_MS}ms between requests, variations=${WARM_VARIATIONS}, mobile=${WARM_MOBILE})`);
 
   const sitemapUrls = await collectUrls();
   console.log(`Discovered ${sitemapUrls.length} sitemap URLs`);
