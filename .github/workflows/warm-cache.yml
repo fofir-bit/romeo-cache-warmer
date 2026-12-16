@@ -6,6 +6,8 @@ on:
     # Per Elementor Tier 3 (Dec 15): Cloudflare rate-limits bot traffic to 10 requests/min,
     # US runners warm US edge locations (useful for Googlebot), not the Israeli ones,
     # and the edge keeps no separate mobile copy. Israeli warming is done from Israel.
+    # Dec 16 2026 (Elementor Tier 3, Dec 14): HARD limit of 1 request per 10 seconds.
+    # warm.js enforces it itself (MIN_INTERVAL_MS, never below 10000).
     - cron: '17 1 * * *'
   workflow_dispatch: {} # lets you run it manually from the Actions tab
 
@@ -20,8 +22,8 @@ jobs:
     # v3 warms ~300 sitemap + ~390 variation URLs twice (desktop + mobile User-Agent),
     # so a fully cold run can take ~50 min.
     # Dec 2026: + pause-and-retry on 429 (host rate-limits runner IPs), so allow longer.
-    # Dec 16 2026: 1 request at a time + 6s pause stays under 10 requests/min (~721 URLs, ~80 min).
-    timeout-minutes: 150
+    # Dec 16 2026: 1 request every 11s, start to start (~721 URLs, ~135 min).
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -31,7 +33,8 @@ jobs:
         env:
           SITE_URL: https://romeo-gifts.co.il
           CONCURRENCY: '1' # one page at a time (Dec 16 2026)
-          DELAY_MS: '6000' # 6s pause: stays under Cloudflare's 10 requests/min bot limit (Dec 16 2026)
+          MIN_INTERVAL_MS: '11000' # max 1 request per 10s (Elementor limit) + margin; enforced in warm.js
+          DELAY_MS: '0' # pacing is done by MIN_INTERVAL_MS
           REQ_TIMEOUT_MS: '20000'
           VERIFY: 'false' # single warming pass (faster run)
           WARM_VARIATIONS: 'true' # v2: also warm ?attribute_pa_... variation URLs

@@ -1,4 +1,4 @@
-name: Warm cache - mobile fast (manual)
+name: Warm cache - mobile (manual)
 
 on:
   workflow_dispatch: {}
@@ -10,7 +10,8 @@ concurrency:
 jobs:
   warm:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Dec 16 2026: Elementor limit is 1 request per 10s, so ~325 pages take ~60 min.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -19,8 +20,9 @@ jobs:
       - name: Mobile-only fast warm (sitemap pages only)
         env:
           SITE_URL: https://romeo-gifts.co.il
-          CONCURRENCY: '2'
-          DELAY_MS: '450'
+          CONCURRENCY: '1'
+          MIN_INTERVAL_MS: '11000' # max 1 request per 10s (Elementor limit) + margin; enforced in warm.js
+          DELAY_MS: '0'
           REQ_TIMEOUT_MS: '20000'
           VERIFY: 'false'
           WARM_VARIATIONS: 'false'
