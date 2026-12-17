@@ -12,8 +12,19 @@ on:
     # GitHub often starts scheduled runs hours late (Dec 16: the 01:17 run started 12:20 UTC)
     # or skips them. Starting earlier leaves room for delays, and the guard step below
     # skips a scheduled run that starts during the day in Israel.
+    # Dec 17 2026: 4 attempts a night (Israel winter time: 00:17, 01:47, 03:17, 04:47).
+    # The first one GitHub actually starts does the warm; the others see that tonight's
+    # warm already succeeded and stop at once. If no warm succeeded and a run starts
+    # in Israeli daytime, it FAILS on purpose so GitHub emails an alert.
     - cron: '17 22 * * *'
+    - cron: '47 23 * * *'
+    - cron: '17 1 * * *'
+    - cron: '47 2 * * *'
   workflow_dispatch: {} # lets you run it manually from the Actions tab
+
+permissions:
+  actions: read # the guard reads this workflow's earlier runs
+  contents: read
 
 # Prevent two runs overlapping if one is still going
 concurrency:
@@ -31,17 +42,34 @@ jobs:
     steps:
       - name: Night-only guard (scheduled runs)
         id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          THIS_RUN: ${{ github.run_id }}
         run: |
           H=$(TZ=Asia/Jerusalem date +%-H)
           echo "Israel time now: $(TZ=Asia/Jerusalem date '+%Y-%m-%d %H:%M')"
-          # A run takes ~2.5h. Scheduled runs may start only 23:00-05:59 Israel time
-          # (so they finish before the business opens at 09:00). Manual runs always run.
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$H" -ge 6 ] && [ "$H" -lt 23 ]; then
-            echo "Scheduled run started at $H:xx Israel time (daytime) - skipping warm."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual run - always warms."; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # "Tonight" starts at 20:00 UTC (22:00 Israel in winter).
+          if [ "$(date -u +%-H)" -ge 20 ]; then CUTOFF=$(date -u +%Y-%m-%dT20:00:00Z); else CUTOFF=$(date -u -d yesterday +%Y-%m-%dT20:00:00Z); fi
+          DONE=no
+          for id in $(gh api "repos/$REPO/actions/workflows/warm-cache.yml/runs?status=success&created=%3E%3D$CUTOFF&per_page=20" --jq '.workflow_runs[].id'); do
+            [ "$id" = "$THIS_RUN" ] && continue
+            ok=$(gh api "repos/$REPO/actions/runs/$id/jobs" --jq '[.jobs[].steps[] | select(.name=="Warm the cache (with in-run retries)" and .conclusion=="success")] | length')
+            if [ "${ok:-0}" -gt 0 ]; then DONE=yes; echo "Tonight's warm already succeeded (run $id)."; break; fi
+          done
+          if [ "$DONE" = "yes" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # A run takes ~2.5h. Scheduled runs may start only 23:00-05:59 Israel time.
+          if [ "$H" -ge 6 ] && [ "$H" -lt 23 ]; then
+            if [ "$H" -lt 12 ]; then
+              echo "::error::No cache warm succeeded tonight, and it is already $H:xx in Israel. Run 'Warm cache' manually from the Actions tab."
+              exit 1
+            fi
+            echo "Daytime scheduled run - skipping."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "No warm yet tonight - warming now."; echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
         if: steps.guard.outputs.run == 'true'
       - uses: actions/setup-node@v5
