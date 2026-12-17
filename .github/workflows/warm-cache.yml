@@ -8,7 +8,11 @@ on:
     # and the edge keeps no separate mobile copy. Israeli warming is done from Israel.
     # Dec 16 2026 (Elementor Tier 3, Dec 14): HARD limit of 1 request per 10 seconds.
     # warm.js enforces it itself (MIN_INTERVAL_MS, never below 10000).
-    - cron: '17 1 * * *'
+    # Dec 17 2026: moved from 01:17 to 22:17 UTC (00:17 Israel in winter, 01:17 in summer).
+    # GitHub often starts scheduled runs hours late (Dec 16: the 01:17 run started 12:20 UTC)
+    # or skips them. Starting earlier leaves room for delays, and the guard step below
+    # skips a scheduled run that starts during the day in Israel.
+    - cron: '17 22 * * *'
   workflow_dispatch: {} # lets you run it manually from the Actions tab
 
 # Prevent two runs overlapping if one is still going
@@ -25,11 +29,27 @@ jobs:
     # Dec 16 2026: 1 request every 11s, start to start (~721 URLs, ~135 min).
     timeout-minutes: 200
     steps:
+      - name: Night-only guard (scheduled runs)
+        id: guard
+        run: |
+          H=$(TZ=Asia/Jerusalem date +%-H)
+          echo "Israel time now: $(TZ=Asia/Jerusalem date '+%Y-%m-%d %H:%M')"
+          # A run takes ~2.5h. Scheduled runs may start only 23:00-05:59 Israel time
+          # (so they finish before the business opens at 09:00). Manual runs always run.
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$H" -ge 6 ] && [ "$H" -lt 23 ]; then
+            echo "Scheduled run started at $H:xx Israel time (daytime) - skipping warm."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
+        if: steps.guard.outputs.run == 'true'
       - uses: actions/setup-node@v5
+        if: steps.guard.outputs.run == 'true'
         with:
           node-version: '22'
       - name: Warm the cache (with in-run retries)
+        if: steps.guard.outputs.run == 'true'
         env:
           SITE_URL: https://romeo-gifts.co.il
           CONCURRENCY: '1' # one page at a time (Dec 16 2026)
