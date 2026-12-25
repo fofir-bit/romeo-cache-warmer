@@ -2,10 +2,10 @@ name: Warm cache
 
 on:
   schedule:
-    # Dec 16 2026: once a night (01:17 UTC = 03:17 Israel in winter), slow, desktop only.
+    # Dec 16 2026: once a night, slow. Dec 25 2026: desktop and then mobile.
     # Per Elementor Tier 3 (Dec 15): Cloudflare rate-limits bot traffic to 10 requests/min,
     # US runners warm US edge locations (useful for Googlebot), not the Israeli ones,
-    # and the edge keeps no separate mobile copy. Israeli warming is done from Israel.
+    # and the edge keeps no separate mobile copy (WP Rocket does). Israeli warming is done from Israel.
     # Dec 16 2026 (Elementor Tier 3, Dec 14): HARD limit of 1 request per 10 seconds.
     # warm.js enforces it itself (MIN_INTERVAL_MS, never below 10000).
     # Dec 17 2026: moved from 01:17 to 22:17 UTC (00:17 Israel in winter, 01:17 in summer).
@@ -20,7 +20,13 @@ on:
     - cron: '47 23 * * *'
     - cron: '17 1 * * *'
     - cron: '47 2 * * *'
-  workflow_dispatch: {} # lets you run it manually from the Actions tab
+  workflow_dispatch: # lets you run it manually from the Actions tab
+    inputs:
+      devices:
+        description: 'Which cache copy to warm'
+        type: choice
+        options: [both, mobile, desktop]
+        default: both
 
 permissions:
   actions: read # the guard reads this workflow's earlier runs
@@ -38,7 +44,8 @@ jobs:
     # so a fully cold run can take ~50 min.
     # Dec 2026: + pause-and-retry on 429 (host rate-limits runner IPs), so allow longer.
     # Dec 16 2026: 1 request every 11s, start to start (~721 URLs, ~135 min).
-    timeout-minutes: 200
+    # Dec 25 2026: desktop + mobile = ~1,474 requests, ~4.5 h (GitHub's own limit is 6 h).
+    timeout-minutes: 350
     steps:
       - name: Night-only guard (scheduled runs)
         id: guard
@@ -61,7 +68,7 @@ jobs:
             if [ "${ok:-0}" -gt 0 ]; then DONE=yes; echo "Tonight's warm already succeeded (run $id)."; break; fi
           done
           if [ "$DONE" = "yes" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          # A run takes ~2.5h. Scheduled runs may start only 23:00-05:59 Israel time.
+          # A run takes ~4.5h (desktop, then mobile). Scheduled runs may start only 23:00-05:59 Israel time.
           if [ "$H" -ge 6 ] && [ "$H" -lt 23 ]; then
             if [ "$H" -lt 12 ]; then
               echo "::error::No cache warm succeeded tonight, and it is already $H:xx in Israel. Run 'Warm cache' manually from the Actions tab."
@@ -86,7 +93,10 @@ jobs:
           REQ_TIMEOUT_MS: '20000'
           VERIFY: 'false' # single warming pass (faster run)
           WARM_VARIATIONS: 'true' # v2: also warm ?attribute_pa_... variation URLs
-          WARM_MOBILE: 'false' # Dec 16 2026: off - the edge keeps no separate mobile copy, WP Rocket page cache is off
+          # Dec 25 2026 (Ofir): always warm both devices. WP Rocket's page cache is active
+          # and keeps a separate mobile copy, which the desktop pass does not fill.
+          WARM_DESKTOP: ${{ inputs.devices != 'mobile' }}
+          WARM_MOBILE: ${{ inputs.devices != 'desktop' }}
           RETRY_429: '6' # v4: on HTTP 429 pause (45s, doubling to 180s max) and retry the URL
           RETRY_429_WAIT_MS: '45000'
         run: |
