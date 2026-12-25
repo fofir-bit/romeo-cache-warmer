@@ -37,6 +37,7 @@ const REQ_TIMEOUT_MS = parseInt(process.env.REQ_TIMEOUT_MS || '30000', 10); // a
 const VERIFY = (process.env.VERIFY || 'true') !== 'false'; // do a 2nd pass to confirm HIT rate
 const WARM_VARIATIONS = (process.env.WARM_VARIATIONS || 'true') !== 'false'; // v2: warm variation URLs too
 const UA = process.env.USER_AGENT || 'Mozilla/5.0 (compatible; RomeoCacheWarmer/3.0; +sitemap warmer)';
+const WARM_DESKTOP = (process.env.WARM_DESKTOP || 'true') !== 'false'; // false = mobile pass only
 const WARM_MOBILE = (process.env.WARM_MOBILE || 'true') !== 'false'; // v3: second pass with a mobile User-Agent
 const MOBILE_UA = process.env.MOBILE_USER_AGENT || 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 RomeoCacheWarmer/3.0';
 
@@ -233,7 +234,7 @@ function summarizeByGroup(results) {
 }
 
 (async () => {
-  console.log(`Cache warm start ${new Date().toISOString()} -> ${SITE} (concurrency=${CONCURRENCY}, min interval=${MIN_INTERVAL_MS}ms between requests, variations=${WARM_VARIATIONS}, mobile=${WARM_MOBILE})`);
+  console.log(`Cache warm start ${new Date().toISOString()} -> ${SITE} (concurrency=${CONCURRENCY}, min interval=${MIN_INTERVAL_MS}ms between requests, variations=${WARM_VARIATIONS}, desktop=${WARM_DESKTOP}, mobile=${WARM_MOBILE})`);
 
   const sitemapUrls = await collectUrls();
   console.log(`Discovered ${sitemapUrls.length} sitemap URLs`);
@@ -248,17 +249,19 @@ function summarizeByGroup(results) {
   ];
   console.log(`Warming ${items.length} URLs total (${sitemapUrls.length} sitemap + ${items.length - sitemapUrls.length} variation)\n`);
 
-  const warm = await pass('warm', items);
-  summarize('warm pass (desktop)', warm);
-  summarizeByGroup(warm);
-
-  let all = warm;
+  let all = [];
+  if (WARM_DESKTOP) {
+    const warm = await pass('warm', items);
+    summarize('warm pass (desktop)', warm);
+    summarizeByGroup(warm);
+    all = warm;
+  }
   if (WARM_MOBILE) {
     console.log('\n=== Mobile pass (WP Rocket mobile cache) ===');
     const mob = await pass('mobile', items, MOBILE_UA);
     summarize('warm pass (mobile)', mob);
     summarizeByGroup(mob);
-    all = warm.concat(mob);
+    all = all.concat(mob);
   }
 
   let stats = summarize('result', all);
