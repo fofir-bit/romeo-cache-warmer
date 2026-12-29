@@ -1,0 +1,40 @@
+name: Night watch (what deletes the copies)
+
+# Started by hand in the evening. Waits until 23:55 Israel time, then opens one quiet page
+# every 20 seconds until 03:55, before the nightly warm starts at 04:00. Changes nothing.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: night-watch
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Wait for 23:55 Israel time
+        run: |
+          S=$(( $(TZ=Asia/Jerusalem date -d '23:55' +%s) - $(date +%s) ))
+          H=$(TZ=Asia/Jerusalem date +%-H)
+          if [ "$H" -lt 4 ]; then echo "Already night - starting now."; exit 0; fi
+          if [ "$S" -gt 21000 ]; then echo "::error::Too early. Start this after 18:10 Israel time."; exit 1; fi
+          if [ "$S" -gt 0 ]; then echo "Waiting $((S / 60)) minutes."; sleep "$S"; fi
+  watch:
+    needs: wait
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Watch until 03:55 Israel time
+        run: |
+          DAY=today; if [ "$(TZ=Asia/Jerusalem date +%-H)" -ge 12 ]; then DAY=tomorrow; fi
+          export UNTIL_ISO=$(date -u -d "@$(TZ=Asia/Jerusalem date -d "$DAY 03:55" +%s)" +%Y-%m-%dT%H:%M:%SZ)
+          node watch.js

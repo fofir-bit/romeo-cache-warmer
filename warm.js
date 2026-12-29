@@ -26,9 +26,19 @@
  *   v1/v2 sent a desktop User-Agent only, so the mobile cache was never warmed.
  *   v3 runs a second pass over the same URLs with a mobile User-Agent.
  *
+ * v4 (Dec 29 2026) - busiest pages first, mobile before desktop.
+ *   priority.txt lists the 60 pages that get about 69% of the visits. Order of a run:
+ *   priority mobile, priority desktop, everything else mobile, everything else desktop.
+ *   Each line in the log now says NEW (the server had to build the page) or READY (a copy
+ *   existed), read from Last-Modified. cf-cache-status alone does not show it: a copy
+ *   served by WP Rocket is reported as DYNAMIC too.
+ *
  * No dependencies. Requires Node 18+ (built-in fetch).
  * Configurable via env vars (see below), all optional.
  */
+
+const fs = require('fs');
+const path = require('path');
 
 const SITE = (process.env.SITE_URL || 'https://romeo-gifts.co.il').replace(/\/+$/, '');
 const CONCURRENCY = Math.max(1, parseInt(process.env.CONCURRENCY || '3', 10)); // keep low to be gentle on the origin
@@ -68,6 +78,34 @@ let loggedBlocker = false;
 let total429 = 0;
 let pauses = 0;
 
+// true = built for this request, false = an existing copy, null = unknown
+function isFresh(headers) {
+  const lm = Date.parse(headers.get('last-modified') || '');
+  const now = Date.parse(headers.get('date') || '') || Date.now();
+  if (!Number.isFinite(lm)) return null;
+  return now - lm < 20000 && headers.get('cf-cache-status') !== 'HIT';
+}
+
+// Cloudflare keeps ONE copy per address for all devices. Right after the mobile pass it would
+// answer the desktop request itself, and WP Rocket would never build the desktop copy.
+// A utm_source value that was not used before skips the Cloudflare copy, and WP Rocket ignores
+// utm_source, so it builds and keeps the normal copy (checked on the live site Dec 29 2026).
+const RUN_TAG = `cw${Date.now().toString(36)}`;
+const bypassEdge = (url, device) => `${url}${url.includes('?') ? '&' : '?'}utm_source=${RUN_TAG}${device}`;
+
+// Never throws: an address that can't be decoded is compared as it is.
+const norm = (u) => { try { return decodeURI(u); } catch { return u; } };
+
+function loadPriority() {
+  try {
+    return fs.readFileSync(path.join(__dirname, 'priority.txt'), 'utf8').split('\n')
+      .map((l) => l.trim()).filter((l) => l.startsWith('/')).map((l) => SITE + l);
+  } catch (e) {
+    console.warn(`[priority] priority.txt not read (${e.code || e}) - using the plain order.`);
+    return [];
+  }
+}
+
 async function timedFetch(url, ua = UA) {
   await throttle();
   const ctrl = new AbortController();
@@ -81,6 +119,7 @@ async function timedFetch(url, ua = UA) {
     });
     const body = await res.text();
     return { ok: res.ok, status: res.status, ms: Date.now() - t0, cf: res.headers.get('cf-cache-status') || '-', body,
+      fresh: isFresh(res.headers),
       server: res.headers.get('server') || '-', ray: res.headers.get('cf-ray') || '-', retryAfter: res.headers.get('retry-after') || '-' };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, cf: 'ERR', error: String((e && e.name) || e), body: '' };
@@ -182,7 +221,7 @@ async function pass(name, items, ua = UA) {
       for (let attempt = 0; ; attempt++) {
         const wait = pauseUntil - Date.now();
         if (wait > 0) await sleep(wait);
-        r = await timedFetch(it.url, ua);
+        r = await timedFetch(bypassEdge(it.url, name), ua);
         if (r.status !== 429) {
           if (r.ok && Date.now() - lastPauseEnd > 5000) nextWait = RETRY_429_WAIT_MS;
           break;
@@ -203,9 +242,9 @@ async function pass(name, items, ua = UA) {
           nextWait = Math.min(nextWait * 2, RETRY_429_MAX_WAIT_MS);
         }
       }
-      results.push({ url: it.url, group: it.group, status: r.status, ms: r.ms, cf: r.cf, error: r.error });
-      const tag = r.cf === 'HIT' ? 'HIT ' : r.cf === 'ERR' ? 'ERR ' : 'MISS';
-      console.log(`[${name}] [${String(my + 1).padStart(3)}/${items.length}] ${it.group === 'variation' ? 'VAR ' : 'PAGE'} ${tag} ${r.status} ${String(r.ms).padStart(5)}ms ${it.url}`);
+      results.push({ url: it.url, group: it.group, status: r.status, ms: r.ms, cf: r.cf, fresh: r.fresh, error: r.error });
+      const tag = r.cf === 'ERR' ? 'ERR  ' : r.fresh === true ? 'NEW  ' : r.fresh === false ? 'READY' : '?    ';
+      console.log(`[${name}] [${String(my + 1).padStart(3)}/${items.length}] ${it.group === 'variation' ? 'VAR ' : 'PAGE'} ${tag} ${r.status} cf=${r.cf} ${String(r.ms).padStart(5)}ms ${it.url}`);
       if (DELAY_MS) await sleep(DELAY_MS);
     }
   }
@@ -215,15 +254,17 @@ async function pass(name, items, ua = UA) {
 
 function summarize(label, results) {
   const hit = results.filter((r) => r.cf === 'HIT').length;
+  const fresh = results.filter((r) => r.fresh === true).length;
+  const ready = results.filter((r) => r.fresh === false).length;
   const rl = results.filter((r) => r.status === 429).length;
   if (rl) console.log(`---- ${label}: ${rl} URLs still rate-limited (429), NOT warmed`);
   const miss = results.filter((r) => r.cf !== 'HIT' && r.cf !== 'ERR').length;
   const err = results.filter((r) => r.cf === 'ERR').length;
   const slow = results.filter((r) => r.ms > 2000).length;
   const avg = Math.round(results.reduce((a, r) => a + r.ms, 0) / (results.length || 1));
-  console.log(`---- ${label}: total=${results.length} HIT=${hit} MISS/DYNAMIC=${miss} ERR=${err} slow(>2s)=${slow} avg=${avg}ms`);
+  console.log(`---- ${label}: total=${results.length} NEW=${fresh} READY=${ready} edge HIT=${hit} ERR=${err} slow(>2s)=${slow} avg=${avg}ms`);
   if (err) results.filter((r) => r.cf === 'ERR').slice(0, 15).forEach((r) => console.log(`     ERR ${r.url} -> ${r.error}`));
-  return { hit, miss, err, slow, avg, total: results.length };
+  return { hit, miss, fresh, ready, err, slow, avg, total: results.length };
 }
 
 function summarizeByGroup(results) {
@@ -249,29 +290,34 @@ function summarizeByGroup(results) {
   ];
   console.log(`Warming ${items.length} URLs total (${sitemapUrls.length} sitemap + ${items.length - sitemapUrls.length} variation)\n`);
 
-  let all = [];
-  if (WARM_DESKTOP) {
-    const warm = await pass('warm', items);
-    summarize('warm pass (desktop)', warm);
-    summarizeByGroup(warm);
-    all = warm;
-  }
-  if (WARM_MOBILE) {
-    console.log('\n=== Mobile pass (WP Rocket mobile cache) ===');
-    const mob = await pass('mobile', items, MOBILE_UA);
-    summarize('warm pass (mobile)', mob);
-    summarizeByGroup(mob);
-    all = all.concat(mob);
+  // v4: busiest pages first, mobile before desktop. Priority pages that no longer exist are skipped.
+  const byUrl = new Map(items.map((it) => [norm(it.url), it]));
+  const first = [...new Set(loadPriority().map((u) => byUrl.get(norm(u))).filter(Boolean))];
+  const inFirst = new Set(first);
+  const rest = items.filter((it) => !inFirst.has(it));
+  console.log(`Priority pages: ${first.length}, the rest: ${rest.length}`);
+
+  const all = [];
+  for (const [part, list] of [['priority', first], ['rest', rest]]) {
+    if (!list.length) continue;
+    for (const [device, on, ua] of [['mobile', WARM_MOBILE, MOBILE_UA], ['desktop', WARM_DESKTOP, UA]]) {
+      if (!on) continue;
+      console.log(`\n=== ${part}, ${device} ===`);
+      const res = await pass(device, list, ua);
+      summarize(`${part}, ${device}`, res);
+      summarizeByGroup(res);
+      all.push(...res);
+    }
   }
 
   let stats = summarize('result', all);
   console.log(`---- rate limit: ${total429} x 429 received, ${pauses} pauses (RETRY_429=${RETRY_429})`);
   if (VERIFY) {
     await sleep(1500);
-    const verify = await pass('verify', items);
+    const verify = await pass('verify', items); // desktop copies only
     stats = summarize('verify pass (the real result)', verify);
     summarizeByGroup(verify);
-    console.log(`\n✅ After warming: ${stats.hit}/${stats.total} pages now served from cache (HIT). Slow(>2s): ${stats.slow}.`);
+    console.log(`\n✅ After warming: ${stats.ready}/${stats.total} pages now have a ready copy. Slow(>2s): ${stats.slow}.`);
   }
 
   if (stats.err / (stats.total || 1) > 0.2) { console.error(`Too many errors (${stats.err}/${stats.total}).`); process.exit(1); }
