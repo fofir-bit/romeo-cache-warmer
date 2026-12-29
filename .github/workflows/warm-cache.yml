@@ -16,6 +16,12 @@ on:
     # The first one GitHub actually starts does the warm; the others see that tonight's
     # warm already succeeded and stop at once. If no warm succeeded and a run starts
     # in Israeli daytime, it FAILS on purpose so GitHub emails an alert.
+    # Dec 29 2026: GitHub started that night's runs only at 06:14 and 06:57 Israel, too late, so
+    # there was no warm. Two earlier attempts added (21:17, 22:47 Israel in winter). Copies built
+    # before ~03:45 Israel were seen to vanish at night (cause unknown), so a run that starts
+    # early WAITS and begins warming at 04:00 Israel. The 06:00 limit is unchanged.
+    - cron: '17 19 * * *'
+    - cron: '47 20 * * *'
     - cron: '17 22 * * *'
     - cron: '47 23 * * *'
     - cron: '17 1 * * *'
@@ -32,20 +38,14 @@ permissions:
   actions: read # the guard reads this workflow's earlier runs
   contents: read
 
-# Prevent two runs overlapping if one is still going
-concurrency:
-  group: warm-cache
-  cancel-in-progress: false
-
 jobs:
-  warm:
+  # Decides if this run should warm, and waits for 04:00 Israel if it started early.
+  # A separate job, because one job may last 6 hours at most and the warm itself needs ~4.5.
+  guard:
     runs-on: ubuntu-latest
-    # v3 warms ~300 sitemap + ~390 variation URLs twice (desktop + mobile User-Agent),
-    # so a fully cold run can take ~50 min.
-    # Dec 2026: + pause-and-retry on 429 (host rate-limits runner IPs), so allow longer.
-    # Dec 16 2026: 1 request every 11s, start to start (~721 URLs, ~135 min).
-    # Dec 25 2026: desktop + mobile = ~1,474 requests, ~4.5 h (GitHub's own limit is 6 h).
-    timeout-minutes: 350
+    timeout-minutes: 330 # longest wait: 23:00 to 04:00
+    outputs:
+      run: ${{ steps.guard.outputs.run }}
     steps:
       - name: Night-only guard (scheduled runs)
         id: guard
@@ -68,6 +68,11 @@ jobs:
             if [ "${ok:-0}" -gt 0 ]; then DONE=yes; echo "Tonight's warm already succeeded (run $id)."; break; fi
           done
           if [ "$DONE" = "yes" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # An earlier run is already waiting or warming: leave it to that one.
+          for st in in_progress queued; do
+            other=$(gh api "repos/$REPO/actions/workflows/warm-cache.yml/runs?status=$st&per_page=20" --jq "[.workflow_runs[].id | select(. < $THIS_RUN)] | length")
+            if [ "${other:-0}" -gt 0 ]; then echo "An earlier run is already on it."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
           # A run takes ~4.5h (desktop, then mobile). Scheduled runs may start only 23:00-05:59 Israel time.
           if [ "$H" -ge 6 ] && [ "$H" -lt 23 ]; then
             if [ "$H" -lt 12 ]; then
@@ -76,15 +81,35 @@ jobs:
             fi
             echo "Daytime scheduled run - skipping."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # Too early: wait for 04:00 Israel (see the note at the top).
+          if [ "$H" -ge 23 ] || [ "$H" -lt 4 ]; then
+            DAY=today; if [ "$H" -ge 23 ]; then DAY=tomorrow; fi
+            WAIT=$(( $(TZ=Asia/Jerusalem date -d "$DAY 04:00" +%s) - $(date +%s) ))
+            echo "Waiting $((WAIT / 60)) minutes, until 04:00 Israel."
+            sleep "$WAIT"
+          fi
           echo "No warm yet tonight - warming now."; echo "run=true" >> "$GITHUB_OUTPUT"
+
+  warm:
+    needs: guard
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    # Prevent two warms overlapping if one is still going
+    concurrency:
+      group: warm-cache
+      cancel-in-progress: false
+    # v3 warms ~300 sitemap + ~390 variation URLs twice (desktop + mobile User-Agent),
+    # so a fully cold run can take ~50 min.
+    # Dec 2026: + pause-and-retry on 429 (host rate-limits runner IPs), so allow longer.
+    # Dec 16 2026: 1 request every 11s, start to start (~721 URLs, ~135 min).
+    # Dec 25 2026: desktop + mobile = ~1,474 requests, ~4.5 h (GitHub's own limit is 6 h).
+    timeout-minutes: 350
+    steps:
       - uses: actions/checkout@v5
-        if: steps.guard.outputs.run == 'true'
       - uses: actions/setup-node@v5
-        if: steps.guard.outputs.run == 'true'
         with:
           node-version: '22'
       - name: Warm the cache (with in-run retries)
-        if: steps.guard.outputs.run == 'true'
         env:
           SITE_URL: https://romeo-gifts.co.il
           CONCURRENCY: '1' # one page at a time (Dec 16 2026)
