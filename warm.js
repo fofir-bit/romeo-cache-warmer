@@ -57,8 +57,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // at most 1 request per 10 seconds to the site. Faster traffic may be treated as a
 // bot attack. Every request this script makes (sitemaps, Store API, pages) waits for
 // its slot, start to start, whatever CONCURRENCY or DELAY_MS say.
-// MIN_INTERVAL_MS can be raised but never set below 10000.
-const MIN_INTERVAL_MS = Math.max(10000, parseInt(process.env.MIN_INTERVAL_MS || '11000', 10));
+// MIN_INTERVAL_MS can be raised but never set below 10000 (except against a local test server).
+const MIN_INTERVAL_MS = Math.max(/^http:\/\/localhost/.test(SITE) ? 1 : 10000, parseInt(process.env.MIN_INTERVAL_MS || '11000', 10));
 let nextSlot = 0;
 async function throttle() {
   const now = Date.now();
@@ -91,7 +91,7 @@ function isFresh(headers) {
 // A utm_source value that was not used before skips the Cloudflare copy, and WP Rocket ignores
 // utm_source, so it builds and keeps the normal copy (checked on the live site Dec 29 2026).
 const RUN_TAG = `cw${Date.now().toString(36)}`;
-const bypassEdge = (url, device) => `${url}${url.includes('?') ? '&' : '?'}utm_source=${RUN_TAG}${device}`;
+const bypassEdge = (url, device, tag = RUN_TAG) => `${url}${url.includes('?') ? '&' : '?'}utm_source=${tag}${device}`;
 
 // Never throws: an address that can't be decoded is compared as it is.
 const norm = (u) => { try { return decodeURI(u); } catch { return u; } };
@@ -119,7 +119,7 @@ async function timedFetch(url, ua = UA) {
     });
     const body = await res.text();
     return { ok: res.ok, status: res.status, ms: Date.now() - t0, cf: res.headers.get('cf-cache-status') || '-', body,
-      fresh: isFresh(res.headers),
+      fresh: isFresh(res.headers), built: Date.parse(res.headers.get('last-modified') || ''),
       server: res.headers.get('server') || '-', ray: res.headers.get('cf-ray') || '-', retryAfter: res.headers.get('retry-after') || '-' };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, cf: 'ERR', error: String((e && e.name) || e), body: '' };
@@ -274,7 +274,7 @@ function summarizeByGroup(results) {
   }
 }
 
-(async () => {
+async function main() {
   console.log(`Cache warm start ${new Date().toISOString()} -> ${SITE} (concurrency=${CONCURRENCY}, min interval=${MIN_INTERVAL_MS}ms between requests, variations=${WARM_VARIATIONS}, desktop=${WARM_DESKTOP}, mobile=${WARM_MOBILE})`);
 
   const sitemapUrls = await collectUrls();
@@ -321,4 +321,8 @@ function summarizeByGroup(results) {
   }
 
   if (stats.err / (stats.total || 1) > 0.2) { console.error(`Too many errors (${stats.err}/${stats.total}).`); process.exit(1); }
-})().catch((e) => { console.error(e); process.exit(1); });
+}
+
+// keeper.js uses the same pace limit, lists and requests.
+module.exports = { UA, MOBILE_UA, sleep, norm, bypassEdge, timedFetch, loadPriority, collectUrls, collectVariationUrls };
+if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });

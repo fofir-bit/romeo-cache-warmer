@@ -1,0 +1,67 @@
+name: Keep copies ready (day)
+
+# Dec 30 2026 (approved by Ofir Dec 29, stage 2 of the plan). See the note at the top of keeper.js.
+# One long run (~5.5 h) that starts the next one when it ends. GitHub starts scheduled runs hours
+# late or skips them, so the schedule below is only a backup that restarts a broken chain.
+# To stop it: Actions tab > "Keep copies ready (day)" > "..." > Disable workflow, then cancel the run.
+on:
+  schedule:
+    - cron: '37 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      resume_from:
+        description: 'Filled in by the run before (place in an unfinished full warm)'
+        type: string
+        default: '0'
+
+permissions:
+  actions: write # start the next run, and see if a warm run is working
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          THIS_RUN: ${{ github.run_id }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          for st in in_progress queued pending waiting; do
+            other=$(gh api "repos/$REPO/actions/workflows/keeper.yml/runs?status=$st&per_page=20" --jq "[.workflow_runs[].id | select(. != $THIS_RUN)] | length")
+            if [ "${other:-0}" -gt 0 ]; then echo "The keeper is already working."; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "run=true" >> "$GITHUB_OUTPUT"
+  keeper:
+    needs: guard
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: keeper
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Keep the copies ready
+        id: keep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_MINUTES: '335'
+          MIN_INTERVAL_MS: '11000' # max 1 request per 10s (Elementor limit) + margin
+          REQ_TIMEOUT_MS: '20000'
+          RESUME_FROM: ${{ inputs.resume_from || '0' }}
+        run: node keeper.js
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME: ${{ steps.keep.outputs.resume }}
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/keeper.yml/dispatches" -f ref=main -f "inputs[resume_from]=${RESUME:-0}"
