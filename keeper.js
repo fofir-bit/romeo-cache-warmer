@@ -110,31 +110,39 @@ async function open(url, device, ua) {
   return r;
 }
 
+// -> names of the devices whose copies were deleted (each device has its own copies)
 async function check() {
-  let built = 0, ok = 0;
+  const seen = { mobile: [0, 0], desktop: [0, 0] }; // [answered, had to be built]
   for (const p of QUIET) {
     for (const [device, ua] of DEVICES) {
       const r = await open(SITE + p, device, ua);
-      if (!r) return null;
+      if (!r) return [];
       if (!r.ok || r.fresh === null) continue;
-      ok++; if (r.fresh) built++;
+      seen[device][0]++; if (r.fresh) seen[device][1]++;
     }
   }
-  log(`Check: ${built} of ${ok} quiet copies were missing`);
-  return ok >= 6 && built / ok >= GONE;
+  log(`Check: missing copies, mobile ${seen.mobile[1]} of ${seen.mobile[0]}, desktop ${seen.desktop[1]} of ${seen.desktop[0]}`);
+  return Object.keys(seen).filter((d) => seen[d][0] >= 4 && seen[d][1] / seen[d][0] >= GONE);
 }
 
 let addresses = null; // sitemap + variation addresses, read once per run
 async function allItems() {
   if (!addresses) {
     const pages = await W.collectUrls();
-    addresses = [...new Set([...pages, ...(await W.collectVariationUrls())])];
+    const list = [...new Set([...pages, ...W.loadPriority(), ...(await W.collectVariationUrls())])];
+    if (pages.length < 50) { log('The sitemap was not read - using a short list this time.'); return order(list); }
+    addresses = list;
   }
-  const inList = new Map(addresses.map((u) => [W.norm(u), u]));
+  return order(addresses);
+}
+
+// Busiest pages first, mobile before desktop.
+function order(list) {
+  const inList = new Map(list.map((u) => [W.norm(u), u]));
   const first = W.loadPriority().map((u) => inList.get(W.norm(u))).filter(Boolean);
   const isFirst = new Set(first);
-  const rest = addresses.filter((u) => !isFirst.has(u));
-  return [first, rest].flatMap((list) => DEVICES.flatMap(([device, ua]) => list.map((url) => ({ url, device, ua }))));
+  const rest = list.filter((u) => !isFirst.has(u));
+  return [first, rest].flatMap((part) => DEVICES.flatMap(([device, ua]) => part.map((url) => ({ url, device, ua }))));
 }
 
 (async () => {
@@ -146,9 +154,12 @@ async function allItems() {
   let nextCheck = 0;
   let nextPriority = 0;
   // The run before this one ended in the middle of a full warm: go on from there.
-  const from = parseInt(process.env.RESUME_FROM || '0', 10);
-  if (from > 0 && await clearToGo()) {
-    const all = await allItems();
+  let scope = [];
+  const [, devices, place] = /^([a-z+]+):(\d+)$/.exec(process.env.RESUME_FROM || '') || [];
+  if (place && await clearToGo()) {
+    scope = devices.split('+');
+    const from = Number(place);
+    const all = (await allItems()).filter((it) => scope.includes(it.device));
     queue = all.slice(from);
     what = 'full warm'; total = all.length;
     nextPriority = Date.now() + PRIORITY_EVERY;
@@ -158,10 +169,13 @@ async function allItems() {
     if (Date.now() >= nextCheck) {
       const deleted = await check();
       nextCheck = Date.now() + CHECK_EVERY;
-      if (deleted && ++fullWarms > MAX_FULL) log('Deleted again, but this run already warmed everything enough times.');
-      else if (deleted) {
-        log('The copies were deleted - warming everything, busiest pages first.');
-        queue = await allItems();
+      if (deleted.length && ++fullWarms > MAX_FULL) log('Deleted again, but this run already warmed everything enough times.');
+      else if (deleted.length) {
+        log(`The ${deleted.join(' + ')} copies were deleted - warming them all, busiest pages first.`);
+        // still in the middle of a warm: the other device may have been waiting its turn
+        const both = what === 'full warm' && queue.length;
+        scope = both ? ['mobile', 'desktop'] : deleted;
+        queue = (await allItems()).filter((it) => scope.includes(it.device));
         what = 'full warm'; total = queue.length; made = 0;
         nextPriority = Date.now() + PRIORITY_EVERY;
       }
@@ -179,7 +193,7 @@ async function allItems() {
     const done = total - queue.length;
     if (!queue.length || done % 60 === 0) log(`${what}: ${done}/${total} opened, ${made} were missing and built`);
   }
-  const resume = what === 'full warm' && queue.length ? total - queue.length : 0;
+  const resume = what === 'full warm' && queue.length ? `${scope.join('+')}:${total - queue.length}` : 0;
   if (process.env.GITHUB_OUTPUT) require('fs').appendFileSync(process.env.GITHUB_OUTPUT, `resume=${resume}\n`);
   log(`Time is over. ${n} pages opened.${queue.length ? ` ${queue.length} left for the next run.` : ''}`);
 })().catch((e) => { console.error(e); process.exit(1); });
